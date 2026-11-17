@@ -1,14 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.trydent.aaresume"
-    android:versionCode="1"
-    android:versionName="1.0.0">
+    android:versionCode="2"
+    android:versionName="1.1.0">
 
     <uses-sdk android:minSdkVersion="33" android:targetSdkVersion="36" />
 
     <!-- Android Auto publishes its projection state through this provider (androidx CarConnection). -->
     <queries>
         <provider android:authorities="androidx.car.app.connection" />
+        <!-- Media apps it can start (Spotify by default). -->
+        <intent>
+            <action android:name="android.media.browse.MediaBrowserService" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.MEDIA_BUTTON" />
+        </intent>
     </queries>
 
     <application

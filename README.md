@@ -1,7 +1,7 @@
 # AA Resume
 
-Presses play once when wireless Android Auto connects and interrupts music that was already
-playing in the car.
+Starts Spotify when the car's Bluetooth connects, and keeps it playing while wireless Android
+Auto connects, which would otherwise pause it.
 
 ## Why
 
@@ -18,21 +18,31 @@ No phone or Android Auto setting changes that order, so this app resumes the mus
 
 ## What it does
 
-1. Tracks whether any media player is playing (`AudioManager.registerAudioPlaybackCallback`).
-   This covers every user and profile on the phone, including cloned apps.
-2. Watches Android Auto's projection state through the same provider that androidx
-   `CarConnection` reads (`content://androidx.car.app.connection`). It listens for
-   Android Auto's update broadcast and also polls once a second for 2 minutes after a
-   Bluetooth audio device connects.
-3. When Android Auto goes from not connected to connected, and media was playing then or
-   within the previous 10 s, it watches for 15 s. If media stops for 1.5 s and the media
-   output is one of the listed Bluetooth devices (default `RS5`), it sends `KEYCODE_MEDIA_PLAY`
-   with `AudioManager.dispatchMediaKeyEvent`. That is the same route the car's own PLAY
-   button takes. It sends at most 2 presses, 4 s apart.
+1. **Car Bluetooth connects** (an A2DP device on the list, default `RS5`): for 25 s it makes
+   sure Spotify is playing, and presses play on it whenever it isn't. To press play it uses
+   Spotify's media session if Spotify is running. Otherwise it tries Spotify's media browser,
+   then a media-button broadcast sent straight to Spotify. Either one starts Spotify even if
+   it was fully stopped. Because play goes to Spotify itself, the car's own PLAY can no longer
+   start whichever app you used last, such as YouTube.
+2. **Android Auto connects** within 2 minutes of that: it keeps watching until 15 s after
+   Android Auto connected and presses play again if Spotify gets paused. That covers the warm
+   start. It presses at most 4 times per start, 4 s apart.
+3. **Android Auto reconnects later in a drive:** if any media was playing within the
+   previous 10 s and then stops, it sends one ordinary media-button PLAY to resume that app.
+   This can be turned off.
 
-It never resumes on the phone speaker. It does nothing when no music was playing beforehand.
-It needs no root and no special permissions. Notification access is required only so the
-system keeps the app running; it never reads notifications.
+Android Auto's state comes from the same provider androidx `CarConnection` reads
+(`content://androidx.car.app.connection`). The app listens for Android Auto's update broadcast,
+and also polls once a second for 2 minutes after the car's Bluetooth connects. It tracks
+playback with `AudioManager.registerAudioPlaybackCallback`, which covers every user and profile,
+including cloned apps.
+
+It never presses play unless a listed Bluetooth device is the media output, so nothing starts
+in your pocket. If you pause, or switch to another app, within the first 25 s (or 15 s after
+Android Auto connects), it will start Spotify again. After that window it leaves playback alone.
+It needs no root. Notification access is required so the system keeps the app running and so
+it can see media sessions; it never reads notifications. The app to start and the device names
+can be changed in the app.
 
 ## Build and install
 
@@ -52,7 +62,8 @@ events, which you can review after a drive. The same lines appear in logcat unde
 adb shell am broadcast -a com.trydent.aaresume.SIMULATE -n com.trydent.aaresume/.DebugReceiver
 ```
 
-This pretends Android Auto just connected and skips the Bluetooth-device check; add
-`--ez any_device false` to keep the check. Start some music, send the broadcast, then
-`adb shell cmd media_session dispatch pause` within a few seconds. The app should press play
-about 1.5 s later.
+This pretends Android Auto just connected; add `--es event bluetooth` to pretend the car's
+Bluetooth connected instead. Either way it skips the Bluetooth-device check; add
+`--ez any_device false` to keep the check. For a warm start: send `event bluetooth` (Spotify
+starts), then `event aa`, then `adb shell cmd media_session dispatch pause` within a few seconds.
+The app should press play again about 1.5 s later.

@@ -38,9 +38,9 @@ public class MainActivity extends Activity {
         col.setPadding(pad, pad, pad, pad);
 
         TextView about = new TextView(this);
-        about.setText("When Android Auto connects and interrupts music that was already playing "
-                + "in the car, this presses play once. It only acts while one of the Bluetooth "
-                + "devices below is the media output.");
+        about.setText("When the car's Bluetooth connects, this starts the app below and keeps it "
+                + "playing while Android Auto connects. It only presses play while one of the "
+                + "Bluetooth devices below is the media output, so it never plays on the phone.");
         about.setPadding(0, 0, 0, dp(12));
         col.addView(about);
 
@@ -53,13 +53,31 @@ public class MainActivity extends Activity {
                 new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)));
         col.addView(access);
 
+        Switch startOn = new Switch(this);
+        startOn.setText("Start music when the car's Bluetooth connects");
+        startOn.setChecked(p.getBoolean(ResumeService.KEY_START_ON_CONNECT, true));
+        startOn.setOnCheckedChangeListener((b, on) ->
+                p.edit().putBoolean(ResumeService.KEY_START_ON_CONNECT, on).apply());
+        startOn.setPadding(0, dp(12), 0, dp(4));
+        col.addView(startOn);
+
         Switch enabled = new Switch(this);
-        enabled.setText("Resume after Android Auto connects");
+        enabled.setText("Resume whatever was playing if Android Auto reconnects mid-drive");
         enabled.setChecked(p.getBoolean(ResumeService.KEY_ENABLED, true));
         enabled.setOnCheckedChangeListener((b, on) ->
                 p.edit().putBoolean(ResumeService.KEY_ENABLED, on).apply());
-        enabled.setPadding(0, dp(12), 0, dp(12));
+        enabled.setPadding(0, dp(4), 0, dp(12));
         col.addView(enabled);
+
+        TextView playerLabel = new TextView(this);
+        playerLabel.setText("App to start (package name)");
+        col.addView(playerLabel);
+
+        EditText playerPkg = new EditText(this);
+        playerPkg.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        playerPkg.setSingleLine(true);
+        playerPkg.setText(p.getString(ResumeService.KEY_PLAYER, ResumeService.DEFAULT_PLAYER));
+        col.addView(playerPkg);
 
         TextView devLabel = new TextView(this);
         devLabel.setText("Bluetooth media devices (comma separated, blank = any)");
@@ -72,10 +90,13 @@ public class MainActivity extends Activity {
         col.addView(devices);
 
         Button save = new Button(this);
-        save.setText("Save devices");
+        save.setText("Save");
         save.setOnClickListener(v -> {
-            p.edit().putString(ResumeService.KEY_DEVICES, devices.getText().toString().trim()).apply();
+            p.edit().putString(ResumeService.KEY_DEVICES, devices.getText().toString().trim())
+                    .putString(ResumeService.KEY_PLAYER, playerPkg.getText().toString().trim())
+                    .apply();
             devices.clearFocus();
+            playerPkg.clearFocus();
             refresh();
         });
         col.addView(save);

@@ -21,24 +21,35 @@ import android.service.notification.NotificationListenerService;
 import android.util.Log;
 import android.view.KeyEvent;
 
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 /**
- * Resumes media that Android Auto interrupts when it connects.
+ * Starts a chosen media app (Spotify) when the car's Bluetooth connects, and keeps it playing
+ * through Android Auto's connection, which otherwise pauses it.
  *
- * On a warm car start the stock Bluetooth reconnects first and the car sends PLAY, so music
- * starts in the car; a few seconds later wireless Android Auto connects and pauses it. When
- * Android Auto connects and media was playing just before, this waits for the pause and sends
- * PLAY once (the same media-button route the car's own PLAY takes), but only while a chosen
- * Bluetooth audio device is the output, so it never resumes on the phone speaker.
+ * <ul>
+ *   <li>Car Bluetooth (a listed A2DP device) connects: for {@link #CONNECT_WINDOW_MS} make sure
+ *       the app is playing, pressing play on it when it isn't.</li>
+ *   <li>Android Auto connects within {@link #AA_AFTER_CONNECT_MS} of that: keep watching until
+ *       {@link #WINDOW_MS} after Android Auto connected, since its session start pauses media.</li>
+ *   <li>Android Auto (re)connects later in a drive: if any media was playing just before, resume
+ *       whatever it was with a normal media-button PLAY.</li>
+ * </ul>
+ * Nothing is ever played unless a listed Bluetooth device is the media output, so it can't
+ * start in a pocket.
  *
- * It is a NotificationListenerService only so the system keeps it running; it ignores
- * notifications.
+ * <p>It is a NotificationListenerService so the system keeps it running and so it may see media
+ * sessions; it ignores notifications.
  */
 public class ResumeService extends NotificationListenerService {
     static final String PREFS = "settings";
-    static final String KEY_ENABLED = "enabled";
+    static final String KEY_START_ON_CONNECT = "start_on_connect";
+    static final String KEY_PLAYER = "player";
+    static final String DEFAULT_PLAYER = "com.spotify.music";
+    static final String KEY_ENABLED = "enabled"; // resume after a mid-drive Android Auto connect
     static final String KEY_DEVICES = "devices";
     static final String DEFAULT_DEVICES = "RS5";
 
@@ -46,39 +57,49 @@ public class ResumeService extends NotificationListenerService {
     static final String CAR_COLUMN = "CarConnectionState";
     static final String CAR_ACTION = "androidx.car.app.connection.action.CAR_CONNECTION_UPDATED";
 
-    /** Media must have been playing within this long before Android Auto connects. */
-    static final long ARM_LOOKBACK_MS = 10_000;
-    /** How long after Android Auto connects to keep watching for the interruption. */
+    /** After the car's Bluetooth connects, keep the player playing this long. */
+    static final long CONNECT_WINDOW_MS = 25_000;
+    /** An Android Auto connect this soon after the car's Bluetooth counts as part of the start. */
+    static final long AA_AFTER_CONNECT_MS = 120_000;
+    /** After Android Auto connects, keep watching this long for the interruption. */
     static final long WINDOW_MS = 15_000;
-    /** Media must be stopped this long before PLAY is sent (skips gaps between tracks). */
+    /** Mid-drive Android Auto connect: media must have played within this long before. */
+    static final long ARM_LOOKBACK_MS = 10_000;
+    /** Media must be stopped this long before play is pressed (skips gaps between tracks). */
     static final long STOPPED_FOR_MS = 1_500;
-    /** Wait between a PLAY and a retry. */
+    /** Wait between presses. */
     static final long RETRY_GAP_MS = 4_000;
-    static final int MAX_RESUMES = 2;
+    static final int MAX_PRESSES = 4;
     static final long TICK_MS = 500;
-    /** After a Bluetooth audio device connects, poll Android Auto's state this long. */
-    static final long POLL_FOR_MS = 120_000;
+    /** After the car's Bluetooth connects, poll Android Auto's state this long. */
     static final long POLL_MS = 1_000;
 
     static volatile ResumeService instance;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private AudioManager audio;
+    private PlayerControl player;
     private boolean started;
 
     /** -1 until first read; 0 = not connected, 1 = native, 2 = projection (Android Auto). */
     private int carState = -1;
-    private boolean playing;
-    private long lastPlayingAt;   // elapsedRealtime; last moment media was seen playing
-    private long stoppedSince;    // elapsedRealtime; when media last stopped
+    private final Set<Integer> a2dpIds = new HashSet<>();
+    private long carBtAt;         // elapsedRealtime the listed car Bluetooth last connected; 0 = not
+    private boolean playing;      // any media player started (all users and profiles)
+    private long lastPlayingAt;
+    private long stoppedSince;
     private long pollUntil;
 
+    // Watch state
     private boolean watching;
+    private String watchPkg;      // null = resume whatever was playing; else keep this app playing
     private long windowEnd;
-    private long nextPlayAllowedAt;
-    private int resumes;
-    private boolean anyDevice;
+    private long notPlayingSince;
+    private long nextPressAt;
+    private int presses;
+    private boolean anyDevice;    // test hook: skip the Bluetooth-device check
     private boolean waitingLogged;
+    private String lastPlayerState;
 
     // ---- lifecycle -------------------------------------------------------------------------
 
@@ -104,7 +125,12 @@ public class ResumeService extends NotificationListenerService {
         started = true;
         instance = this;
         audio = getSystemService(AudioManager.class);
+        player = new PlayerControl(this, handler, new ComponentName(this, ResumeService.class));
 
+        // Devices already connected now are not "new connections".
+        for (AudioDeviceInfo d : audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+            if (d.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP) a2dpIds.add(d.getId());
+        }
         audio.registerAudioPlaybackCallback(playbackCallback, handler);
         updatePlaying(audio.getActivePlaybackConfigurations());
         registerReceiver(carReceiver, new IntentFilter(CAR_ACTION), Context.RECEIVER_EXPORTED);
@@ -131,7 +157,13 @@ public class ResumeService extends NotificationListenerService {
         } catch (IllegalArgumentException ignored) {
         }
         getContentResolver().unregisterContentObserver(carObserver);
+        player.release();
+        a2dpIds.clear();
         EventLog.add(this, "service stopped");
+    }
+
+    private SharedPreferences prefs() {
+        return getSharedPreferences(PREFS, MODE_PRIVATE);
     }
 
     // ---- media playback tracking -----------------------------------------------------------
@@ -160,7 +192,51 @@ public class ResumeService extends NotificationListenerService {
         playing = now;
         if (!now) stoppedSince = t;
         Log.d(EventLog.TAG, "media " + (now ? "playing" : "stopped"));
-        if (watching) EventLog.add(this, "  media " + (now ? "playing" : "stopped"));
+        if (watching && watchPkg == null) EventLog.add(this, "  media " + (now ? "playing" : "stopped"));
+    }
+
+    // ---- car Bluetooth ---------------------------------------------------------------------
+
+    private final AudioDeviceCallback deviceCallback = new AudioDeviceCallback() {
+        @Override
+        public void onAudioDevicesAdded(AudioDeviceInfo[] added) {
+            for (AudioDeviceInfo d : added) {
+                if (!d.isSink() || d.getType() != AudioDeviceInfo.TYPE_BLUETOOTH_A2DP) continue;
+                if (!a2dpIds.add(d.getId())) continue; // already known (e.g. initial callback)
+                String name = String.valueOf(d.getProductName());
+                boolean listed = matches(name, prefs().getString(KEY_DEVICES, DEFAULT_DEVICES));
+                EventLog.add(ResumeService.this, "Bluetooth media connected: " + name
+                        + (listed ? "" : " (not listed; ignoring)"));
+                if (listed) onCarBluetoothConnected(false);
+            }
+        }
+
+        @Override
+        public void onAudioDevicesRemoved(AudioDeviceInfo[] removed) {
+            for (AudioDeviceInfo d : removed) {
+                if (d.getType() != AudioDeviceInfo.TYPE_BLUETOOTH_A2DP) continue;
+                if (!a2dpIds.remove(d.getId())) continue;
+                EventLog.add(ResumeService.this, "Bluetooth media disconnected: " + d.getProductName());
+                if (targetDevice() == null) {
+                    carBtAt = 0;
+                    if (watching && !anyDevice) endWatch("car Bluetooth disconnected");
+                }
+            }
+        }
+    };
+
+    private void onCarBluetoothConnected(boolean anyDevice) {
+        long t = SystemClock.elapsedRealtime();
+        carBtAt = t;
+        // Watch for Android Auto closely for a while, in case its broadcast is late or missed.
+        pollUntil = t + AA_AFTER_CONNECT_MS;
+        handler.removeCallbacks(poll);
+        handler.post(poll);
+
+        if (!prefs().getBoolean(KEY_START_ON_CONNECT, true)) return;
+        String pkg = prefs().getString(KEY_PLAYER, DEFAULT_PLAYER).trim();
+        if (pkg.isEmpty()) return;
+        startWatch(pkg, t + CONNECT_WINDOW_MS, anyDevice, /* pressNow= */ true);
     }
 
     // ---- Android Auto connection state -----------------------------------------------------
@@ -176,22 +252,6 @@ public class ResumeService extends NotificationListenerService {
         @Override
         public void onChange(boolean selfChange) {
             refreshCarState("observer");
-        }
-    };
-
-    private final AudioDeviceCallback deviceCallback = new AudioDeviceCallback() {
-        @Override
-        public void onAudioDevicesAdded(AudioDeviceInfo[] added) {
-            for (AudioDeviceInfo d : added) {
-                if (d.isSink() && d.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP) {
-                    Log.i(EventLog.TAG, "A2DP output added: " + d.getProductName());
-                    // The car's Bluetooth often comes up first on a warm start; watch for Android
-                    // Auto closely for a while in case its broadcast is late or missed.
-                    pollUntil = SystemClock.elapsedRealtime() + POLL_FOR_MS;
-                    handler.removeCallbacks(poll);
-                    handler.post(poll);
-                }
-            }
         }
     };
 
@@ -223,45 +283,70 @@ public class ResumeService extends NotificationListenerService {
         if (old == -1) return; // first read at startup; not a transition
         EventLog.add(this, "Android Auto state " + old + " -> " + s + " (" + why + ")");
         if (old == 0 && s != 0) onProjectionStarted(false);
-        if (s == 0 && watching) endWatch("Android Auto disconnected");
     }
 
     int carState() {
         return carState;
     }
 
-    // ---- resume logic ----------------------------------------------------------------------
-
-    void simulateProjectionStart(boolean anyDevice) {
-        handler.post(() -> {
-            EventLog.add(this, "simulated Android Auto connect" + (anyDevice ? " (any output)" : ""));
-            onProjectionStarted(anyDevice);
-        });
-    }
-
     private void onProjectionStarted(boolean anyDevice) {
-        SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
-        if (!p.getBoolean(KEY_ENABLED, true)) {
-            EventLog.add(this, "disabled; ignoring");
-            return;
-        }
         long t = SystemClock.elapsedRealtime();
+        if (carBtAt > 0 && t - carBtAt <= AA_AFTER_CONNECT_MS
+                && prefs().getBoolean(KEY_START_ON_CONNECT, true)) {
+            String pkg = prefs().getString(KEY_PLAYER, DEFAULT_PLAYER).trim();
+            if (!pkg.isEmpty()) {
+                // Part of getting into the car: keep the player going through Android Auto's start.
+                startWatch(pkg, t + WINDOW_MS, anyDevice, false);
+                return;
+            }
+        }
+        if (!prefs().getBoolean(KEY_ENABLED, true)) return;
         boolean recent = lastPlayingAt > 0 && t - lastPlayingAt <= ARM_LOOKBACK_MS;
         if (!playing && !recent) {
             EventLog.add(this, "no media in the last " + ARM_LOOKBACK_MS / 1000 + "s; nothing to do");
             return;
         }
-        EventLog.add(this, "media " + (playing ? "is playing" : "stopped "
-                + (t - stoppedSince) / 100 / 10.0 + "s ago") + "; watching "
-                + WINDOW_MS / 1000 + "s for an interruption");
+        startWatch(null, t + WINDOW_MS, anyDevice, false);
+    }
+
+    // ---- watching --------------------------------------------------------------------------
+
+    private void startWatch(String pkg, long end, boolean anyDevice, boolean pressNow) {
+        long t = SystemClock.elapsedRealtime();
+        boolean extend = watching && (pkg == null ? watchPkg == null : pkg.equals(watchPkg));
+        if (extend) {
+            windowEnd = Math.max(windowEnd, end);
+            this.anyDevice |= anyDevice;
+            EventLog.add(this, "still watching; window extended to " + (windowEnd - t) / 1000 + "s");
+            return;
+        }
         watching = true;
-        windowEnd = t + WINDOW_MS;
-        nextPlayAllowedAt = 0;
-        resumes = 0;
+        watchPkg = pkg;
+        windowEnd = end;
+        presses = 0;
+        nextPressAt = 0;
+        notPlayingSince = pressNow ? t - STOPPED_FOR_MS : 0;
         waitingLogged = false;
+        lastPlayerState = null;
         this.anyDevice = anyDevice;
+        EventLog.add(this, (pkg != null ? "keeping " + pkg + " playing" : "media "
+                + (playing ? "is playing" : "stopped " + (t - stoppedSince) / 100 / 10.0 + "s ago")
+                + "; resuming it if interrupted") + " for " + (end - t) / 1000 + "s");
         handler.removeCallbacks(tick);
         handler.post(tick);
+    }
+
+    private boolean watchedIsPlaying() {
+        if (watchPkg == null) {
+            updatePlaying(audio.getActivePlaybackConfigurations());
+            return playing;
+        }
+        String st = player.describe(watchPkg);
+        if (!st.equals(lastPlayerState)) {
+            lastPlayerState = st;
+            EventLog.add(this, "  " + watchPkg + ": " + st);
+        }
+        return player.isPlaying(watchPkg);
     }
 
     private final Runnable tick = new Runnable() {
@@ -272,25 +357,28 @@ public class ResumeService extends NotificationListenerService {
                 endWatch("window ended");
                 return;
             }
-            updatePlaying(audio.getActivePlaybackConfigurations());
-            if (!playing && t - stoppedSince >= STOPPED_FOR_MS && t >= nextPlayAllowedAt) {
-                String dev = targetDevice();
-                if (dev == null && !anyDevice) {
-                    if (!waitingLogged) {
-                        waitingLogged = true;
-                        EventLog.add(ResumeService.this,
-                                "  stopped, but the media output isn't a listed Bluetooth device; not resuming");
-                    }
-                } else {
-                    sendPlay();
-                    resumes++;
-                    nextPlayAllowedAt = t + RETRY_GAP_MS;
-                    EventLog.add(ResumeService.this, "sent PLAY (" + resumes + "/" + MAX_RESUMES
-                            + ") output " + (dev != null ? dev : "any"));
-                    if (resumes >= MAX_RESUMES) {
-                        // Leave a little time to log whether the last one took.
-                        windowEnd = Math.min(windowEnd, t + RETRY_GAP_MS);
-                        nextPlayAllowedAt = Long.MAX_VALUE;
+            if (watchedIsPlaying()) {
+                notPlayingSince = 0;
+            } else {
+                if (notPlayingSince == 0) {
+                    notPlayingSince = watchPkg == null && stoppedSince > 0 ? stoppedSince : t;
+                }
+                if (t - notPlayingSince >= STOPPED_FOR_MS && t >= nextPressAt
+                        && presses < MAX_PRESSES) {
+                    String dev = targetDevice();
+                    if (dev == null && !anyDevice) {
+                        if (!waitingLogged) {
+                            waitingLogged = true;
+                            EventLog.add(ResumeService.this, "  not playing, but the media output "
+                                    + "isn't a listed Bluetooth device; not pressing play");
+                        }
+                    } else {
+                        presses++;
+                        nextPressAt = t + RETRY_GAP_MS;
+                        EventLog.add(ResumeService.this, "  press play " + presses + "/"
+                                + MAX_PRESSES + ", output " + (dev != null ? dev : "any"));
+                        if (watchPkg != null) player.play(watchPkg);
+                        else sendMediaButtonPlay();
                     }
                 }
             }
@@ -302,13 +390,26 @@ public class ResumeService extends NotificationListenerService {
         if (!watching) return;
         watching = false;
         handler.removeCallbacks(tick);
-        EventLog.add(this, "done (" + why + "): " + resumes + " PLAY sent, media "
-                + (playing ? "playing" : "stopped"));
+        String now = watchPkg != null ? watchPkg + " " + player.describe(watchPkg)
+                : "media " + (playing ? "playing" : "stopped");
+        EventLog.add(this, "done (" + why + "): " + presses + " press(es); " + now);
     }
+
+    // ---- test hooks ------------------------------------------------------------------------
+
+    void simulate(String event, boolean anyDevice) {
+        handler.post(() -> {
+            EventLog.add(this, "simulated " + event + (anyDevice ? " (any output)" : ""));
+            if (event.equals("bluetooth")) onCarBluetoothConnected(anyDevice);
+            else onProjectionStarted(anyDevice);
+        });
+    }
+
+    // ---- helpers ---------------------------------------------------------------------------
 
     /** Name of the current Bluetooth media output if it matches the configured names. */
     private String targetDevice() {
-        String cfg = getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_DEVICES, DEFAULT_DEVICES);
+        String cfg = prefs().getString(KEY_DEVICES, DEFAULT_DEVICES);
         for (AudioDeviceInfo d : audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
             if (d.getType() != AudioDeviceInfo.TYPE_BLUETOOTH_A2DP) continue;
             String name = String.valueOf(d.getProductName());
@@ -329,7 +430,7 @@ public class ResumeService extends NotificationListenerService {
         return any; // empty list = any Bluetooth media device
     }
 
-    private void sendPlay() {
+    private void sendMediaButtonPlay() {
         long now = SystemClock.uptimeMillis();
         audio.dispatchMediaKeyEvent(
                 new KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY, 0));
