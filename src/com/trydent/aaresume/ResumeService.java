@@ -67,6 +67,12 @@ public class ResumeService extends NotificationListenerService {
     static final long ARM_LOOKBACK_MS = 10_000;
     /** Media must be stopped this long before play is pressed (skips gaps between tracks). */
     static final long STOPPED_FOR_MS = 1_500;
+    /**
+     * After the car's Bluetooth connects, wait this long before the first press. The Audi opens
+     * its AVRCP control channel 0.5–1.1 s after A2DP and immediately sends STOP, which would
+     * pause anything started before then.
+     */
+    static final long FIRST_PRESS_DELAY_MS = 2_500;
     /** Wait between presses. */
     static final long RETRY_GAP_MS = 4_000;
     static final int MAX_PRESSES = 4;
@@ -236,7 +242,7 @@ public class ResumeService extends NotificationListenerService {
         if (!prefs().getBoolean(KEY_START_ON_CONNECT, true)) return;
         String pkg = prefs().getString(KEY_PLAYER, DEFAULT_PLAYER).trim();
         if (pkg.isEmpty()) return;
-        startWatch(pkg, t + CONNECT_WINDOW_MS, anyDevice, /* pressNow= */ true);
+        startWatch(pkg, t + CONNECT_WINDOW_MS, anyDevice, FIRST_PRESS_DELAY_MS);
     }
 
     // ---- Android Auto connection state -----------------------------------------------------
@@ -296,7 +302,7 @@ public class ResumeService extends NotificationListenerService {
             String pkg = prefs().getString(KEY_PLAYER, DEFAULT_PLAYER).trim();
             if (!pkg.isEmpty()) {
                 // Part of getting into the car: keep the player going through Android Auto's start.
-                startWatch(pkg, t + WINDOW_MS, anyDevice, false);
+                startWatch(pkg, t + WINDOW_MS, anyDevice, -1);
                 return;
             }
         }
@@ -306,12 +312,16 @@ public class ResumeService extends NotificationListenerService {
             EventLog.add(this, "no media in the last " + ARM_LOOKBACK_MS / 1000 + "s; nothing to do");
             return;
         }
-        startWatch(null, t + WINDOW_MS, anyDevice, false);
+        startWatch(null, t + WINDOW_MS, anyDevice, -1);
     }
 
     // ---- watching --------------------------------------------------------------------------
 
-    private void startWatch(String pkg, long end, boolean anyDevice, boolean pressNow) {
+    /**
+     * @param firstPressDelay >= 0: press this long from now if not playing, without waiting for
+     *     {@link #STOPPED_FOR_MS}; -1: only press once media has been stopped that long.
+     */
+    private void startWatch(String pkg, long end, boolean anyDevice, long firstPressDelay) {
         long t = SystemClock.elapsedRealtime();
         boolean extend = watching && (pkg == null ? watchPkg == null : pkg.equals(watchPkg));
         if (extend) {
@@ -324,8 +334,8 @@ public class ResumeService extends NotificationListenerService {
         watchPkg = pkg;
         windowEnd = end;
         presses = 0;
-        nextPressAt = 0;
-        notPlayingSince = pressNow ? t - STOPPED_FOR_MS : 0;
+        nextPressAt = firstPressDelay >= 0 ? t + firstPressDelay : 0;
+        notPlayingSince = firstPressDelay >= 0 ? t - STOPPED_FOR_MS : 0;
         waitingLogged = false;
         lastPlayerState = null;
         this.anyDevice = anyDevice;
