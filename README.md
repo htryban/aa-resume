@@ -18,8 +18,8 @@ No phone or Android Auto setting changes that order, so this app resumes the mus
 
 ## What it does
 
-1. **Car Bluetooth connects** (an A2DP device on the list, default `RS5`): for 25 s it makes
-   sure Spotify is playing, and presses play on it whenever it isn't. To press play it uses
+1. **Car Bluetooth connects** (an A2DP device on the device list, default `RS5`, or on the
+   box list, default `XDCPA73W`): 2.5 s later, and for 25 s in all, it makes sure Spotify is playing, and presses play on it whenever it isn't. To press play it uses
    Spotify's media session if Spotify is running. Otherwise it tries Spotify's media browser,
    then a media-button broadcast sent straight to Spotify. Either one starts Spotify even if
    it was fully stopped. Because play goes to Spotify itself, the car's own PLAY can no longer
@@ -31,14 +31,23 @@ No phone or Android Auto setting changes that order, so this app resumes the mus
    previous 10 s and then stops, it sends one ordinary media-button PLAY to resume that app.
    This can be turned off.
 
+**Two kinds of car.** In the Audi, music goes over the car's own Bluetooth (`RS5`). The Audi's
+Android Auto box doesn't carry music, so it isn't listed. In the 4Runner, the Android Auto
+box (`XDCPA73W`) carries music itself. Its Bluetooth audio connects first. Once Android Auto is
+up, the phone drops that Bluetooth audio on purpose and sends music through Android Auto
+instead (remote submix). Boxes on the box list count as "the car" in two cases: while their
+Bluetooth audio is connected, or while Android Auto is connected and the box's call link (SCO)
+is still up. When a box's Bluetooth audio drops during the start, the app keeps watching for
+20 s more, because that handover pauses the player.
+
 Android Auto's state comes from the same provider androidx `CarConnection` reads
 (`content://androidx.car.app.connection`). The app listens for Android Auto's update broadcast,
 and also polls once a second for 2 minutes after the car's Bluetooth connects. It tracks
 playback with `AudioManager.registerAudioPlaybackCallback`, which covers every user and profile,
 including cloned apps.
 
-It never presses play unless a listed Bluetooth device is the media output, so nothing starts
-in your pocket. If you pause, or switch to another app, within the first 25 s (or 15 s after
+It never presses play unless music would reach the car, as above, so nothing starts in your
+pocket. If you pause, or switch to another app, within the first 25 s (or 15 s after
 Android Auto connects), it will start Spotify again. After that window it leaves playback alone.
 It needs no root. Notification access is required so the system keeps the app running and so
 it can see media sessions; it never reads notifications. The app to start and the device names

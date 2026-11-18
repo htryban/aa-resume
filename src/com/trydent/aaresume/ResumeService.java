@@ -52,6 +52,16 @@ public class ResumeService extends NotificationListenerService {
     static final String KEY_ENABLED = "enabled"; // resume after a mid-drive Android Auto connect
     static final String KEY_DEVICES = "devices";
     static final String DEFAULT_DEVICES = "RS5";
+    /**
+     * Android Auto boxes that carry music themselves. Their Bluetooth audio connects first, then
+     * the phone drops it on purpose once Android Auto is up and sends media through Android Auto
+     * (remote submix) instead. While Android Auto is connected and the box is still connected
+     * (its Bluetooth audio, or its call link once audio has dropped), playing is safe.
+     */
+    static final String KEY_BOXES = "aa_boxes";
+    static final String DEFAULT_BOXES = "XDCPA73W";
+    /** When a listed Bluetooth audio device drops mid-watch, keep watching this much longer. */
+    static final long HANDOVER_MS = 20_000;
 
     static final Uri CAR_URI = Uri.parse("content://androidx.car.app.connection");
     static final String CAR_COLUMN = "CarConnectionState";
@@ -210,9 +220,10 @@ public class ResumeService extends NotificationListenerService {
                 if (!d.isSink() || d.getType() != AudioDeviceInfo.TYPE_BLUETOOTH_A2DP) continue;
                 if (!a2dpIds.add(d.getId())) continue; // already known (e.g. initial callback)
                 String name = String.valueOf(d.getProductName());
-                boolean listed = matches(name, prefs().getString(KEY_DEVICES, DEFAULT_DEVICES));
+                boolean box = isBox(name);
+                boolean listed = box || matches(name, prefs().getString(KEY_DEVICES, DEFAULT_DEVICES));
                 EventLog.add(ResumeService.this, "Bluetooth media connected: " + name
-                        + (listed ? "" : " (not listed; ignoring)"));
+                        + (box ? " (Android Auto box)" : listed ? "" : " (not listed; ignoring)"));
                 if (listed) onCarBluetoothConnected(false);
             }
         }
@@ -222,14 +233,46 @@ public class ResumeService extends NotificationListenerService {
             for (AudioDeviceInfo d : removed) {
                 if (d.getType() != AudioDeviceInfo.TYPE_BLUETOOTH_A2DP) continue;
                 if (!a2dpIds.remove(d.getId())) continue;
-                EventLog.add(ResumeService.this, "Bluetooth media disconnected: " + d.getProductName());
-                if (targetDevice() == null) {
+                String name = String.valueOf(d.getProductName());
+                EventLog.add(ResumeService.this, "Bluetooth media disconnected: " + name);
+                if (isBox(name)) {
+                    // Normal for a box: the phone hands music over to Android Auto. That handover
+                    // pauses the player, so keep watching through it.
+                    if (watching) {
+                        windowEnd = Math.max(windowEnd, SystemClock.elapsedRealtime() + HANDOVER_MS);
+                        EventLog.add(ResumeService.this, "  handover to Android Auto; watching "
+                                + HANDOVER_MS / 1000 + "s more");
+                    }
+                } else if (carOutput() == null) {
                     carBtAt = 0;
                     if (watching && !anyDevice) endWatch("car Bluetooth disconnected");
                 }
             }
         }
     };
+
+    private boolean isBox(String name) {
+        String cfg = prefs().getString(KEY_BOXES, DEFAULT_BOXES);
+        return !cfg.trim().isEmpty() && matches(name, cfg);
+    }
+
+    /** Bluetooth and Android Auto outputs, for the log. */
+    private String describeOutputs() {
+        StringBuilder sb = new StringBuilder();
+        for (AudioDeviceInfo d : audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+            String type;
+            switch (d.getType()) {
+                case AudioDeviceInfo.TYPE_BLUETOOTH_A2DP: type = "a2dp"; break;
+                case AudioDeviceInfo.TYPE_BLUETOOTH_SCO: type = "sco"; break;
+                case AudioDeviceInfo.TYPE_REMOTE_SUBMIX: type = "submix"; break;
+                case AudioDeviceInfo.TYPE_BUS: type = "bus"; break;
+                default: continue;
+            }
+            if (sb.length() > 0) sb.append(", ");
+            sb.append(type).append(':').append(d.getProductName());
+        }
+        return sb.length() == 0 ? "none" : sb.toString();
+    }
 
     private void onCarBluetoothConnected(boolean anyDevice) {
         long t = SystemClock.elapsedRealtime();
@@ -287,7 +330,8 @@ public class ResumeService extends NotificationListenerService {
         int old = carState;
         carState = s;
         if (old == -1) return; // first read at startup; not a transition
-        EventLog.add(this, "Android Auto state " + old + " -> " + s + " (" + why + ")");
+        EventLog.add(this, "Android Auto state " + old + " -> " + s + " (" + why + "); outputs "
+                + describeOutputs());
         if (old == 0 && s != 0) onProjectionStarted(false);
     }
 
@@ -375,12 +419,12 @@ public class ResumeService extends NotificationListenerService {
                 }
                 if (t - notPlayingSince >= STOPPED_FOR_MS && t >= nextPressAt
                         && presses < MAX_PRESSES) {
-                    String dev = targetDevice();
+                    String dev = carOutput();
                     if (dev == null && !anyDevice) {
                         if (!waitingLogged) {
                             waitingLogged = true;
                             EventLog.add(ResumeService.this, "  not playing, but the media output "
-                                    + "isn't a listed Bluetooth device; not pressing play");
+                                    + "isn't the car (outputs " + describeOutputs() + "); not pressing play yet");
                         }
                     } else {
                         presses++;
@@ -417,13 +461,25 @@ public class ResumeService extends NotificationListenerService {
 
     // ---- helpers ---------------------------------------------------------------------------
 
-    /** Name of the current Bluetooth media output if it matches the configured names. */
-    private String targetDevice() {
+    /**
+     * Where music would reach the car right now, or null if it would play on the phone:
+     * a listed Bluetooth audio device (or box), or, while Android Auto is connected, a listed
+     * box that is still connected by Bluetooth audio or its call link.
+     */
+    private String carOutput() {
         String cfg = prefs().getString(KEY_DEVICES, DEFAULT_DEVICES);
-        for (AudioDeviceInfo d : audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+        AudioDeviceInfo[] outs = audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
+        for (AudioDeviceInfo d : outs) {
             if (d.getType() != AudioDeviceInfo.TYPE_BLUETOOTH_A2DP) continue;
             String name = String.valueOf(d.getProductName());
-            if (matches(name, cfg)) return name;
+            if (matches(name, cfg) || isBox(name)) return name;
+        }
+        if (carState == 2) {
+            for (AudioDeviceInfo d : outs) {
+                if (d.getType() != AudioDeviceInfo.TYPE_BLUETOOTH_SCO) continue;
+                String name = String.valueOf(d.getProductName());
+                if (isBox(name)) return name + " via Android Auto";
+            }
         }
         return null;
     }

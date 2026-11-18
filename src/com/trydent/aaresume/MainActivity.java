@@ -89,13 +89,27 @@ public class MainActivity extends Activity {
         devices.setText(p.getString(ResumeService.KEY_DEVICES, ResumeService.DEFAULT_DEVICES));
         col.addView(devices);
 
+        TextView boxLabel = new TextView(this);
+        boxLabel.setText("Android Auto boxes that play music through Android Auto "
+                + "(Bluetooth names, comma separated)");
+        boxLabel.setPadding(0, dp(8), 0, 0);
+        col.addView(boxLabel);
+
+        EditText boxes = new EditText(this);
+        boxes.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        boxes.setSingleLine(true);
+        boxes.setText(p.getString(ResumeService.KEY_BOXES, ResumeService.DEFAULT_BOXES));
+        col.addView(boxes);
+
         Button save = new Button(this);
         save.setText("Save");
         save.setOnClickListener(v -> {
             p.edit().putString(ResumeService.KEY_DEVICES, devices.getText().toString().trim())
                     .putString(ResumeService.KEY_PLAYER, playerPkg.getText().toString().trim())
+                    .putString(ResumeService.KEY_BOXES, boxes.getText().toString().trim())
                     .apply();
             devices.clearFocus();
+            boxes.clearFocus();
             playerPkg.clearFocus();
             refresh();
         });
