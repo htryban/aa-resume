@@ -1,7 +1,8 @@
 # AA Resume
 
 Starts Spotify when the car's Bluetooth connects, and keeps it playing while wireless Android
-Auto connects, which would otherwise pause it.
+Auto connects, which would otherwise pause it. If you were watching or listening to something
+in YouTube, Patreon or another listed app in the last 15 minutes, it resumes that instead.
 
 ## Why
 
@@ -24,6 +25,14 @@ No phone or Android Auto setting changes that order, so this app resumes the mus
    then a media-button broadcast sent straight to Spotify. Either one starts Spotify even if
    it was fully stopped. Because play goes to Spotify itself, the car's own PLAY can no longer
    start whichever app you used last, such as YouTube.
+   **Recent apps first:** if one of the recent apps (default `app.morphe.android.youtube`,
+   `com.patreon.android`, `com.fourthwall.wla.benemil`) played within the last 15 minutes, and
+   more recently than Spotify, it keeps that app playing instead. The most recent one wins. It
+   only does this while the app still has a media session to resume, which is the case unless
+   the app was closed or killed. If it has none, Spotify starts as usual. The app watches every
+   media session's playback state to know when each app last played. It remembers this across
+   restarts of AA Resume. Only copies of the apps in the main profile count: a cloned YouTube
+   in a clone or work profile is ignored, and so is its playback.
 2. **Android Auto connects** within 2 minutes of that: it keeps watching until 15 s after
    Android Auto connected and presses play again if Spotify gets paused. That covers the warm
    start. It presses at most 4 times per start, 4 s apart.
@@ -50,8 +59,9 @@ It never presses play unless music would reach the car, as above, so nothing sta
 pocket. If you pause, or switch to another app, within the first 25 s (or 15 s after
 Android Auto connects), it will start Spotify again. After that window it leaves playback alone.
 It needs no root. Notification access is required so the system keeps the app running and so
-it can see media sessions; it never reads notifications. The app to start and the device names
-can be changed in the app.
+it can see media sessions. The only part of a notification it reads is the media session a
+media notification points to; it never reads their text. The app to start, the recent apps and
+their time limit, and the device names can be changed in the app.
 
 ## Install
 
@@ -60,7 +70,8 @@ can be changed in the app.
 3. Set the names to match your car. **Bluetooth media devices** is the car's own Bluetooth
    name as Android shows it under connected devices (default `RS5`). **Android Auto boxes** is
    for a wireless Android Auto box that carries music itself (default `XDCPA73W`); leave it
-   blank if you don't have one. Tap **Save**.
+   blank if you don't have one. Change the recent apps or the minutes if you like (blank list
+   = always Spotify). Tap **Save**.
 
 The app shows a log of recent events, which you can review after a drive. The same lines
 appear in logcat under the tag `AAResume`.

@@ -12,41 +12,67 @@ import android.os.Handler;
 import android.os.SystemClock;
 import android.view.KeyEvent;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Supplier;
 
-/** Finds and starts one specific media app (Spotify by default), whether or not it is running. */
+/** Finds and starts one specific media app (Spotify by default, or one played recently). */
 final class PlayerControl {
     private final Context ctx;
     private final Handler handler;
     private final ComponentName listener;
+    /** This user's sessions found through media notifications (see ResumeService). */
+    private final Supplier<List<MediaController>> extra;
     private MediaBrowser browser;
 
-    PlayerControl(Context ctx, Handler handler, ComponentName listener) {
+    PlayerControl(Context ctx, Handler handler, ComponentName listener,
+            Supplier<List<MediaController>> extra) {
         this.ctx = ctx;
         this.handler = handler;
         this.listener = listener;
+        this.extra = extra;
     }
 
-    /** The app's active media session in this user, or null if it has none right now. */
+    /**
+     * The app's best media session in this user, or null if it has none right now. Apps such as
+     * YouTube keep more than one session, so prefer one that is playing, then one that is paused,
+     * then the most recently updated.
+     */
     MediaController controller(String pkg) {
+        MediaController best = null;
+        int bestRank = -1;
+        long bestAt = -1;
         try {
-            List<MediaController> list = ctx.getSystemService(MediaSessionManager.class)
-                    .getActiveSessions(listener);
+            List<MediaController> list = new ArrayList<>(ctx.getSystemService(
+                    MediaSessionManager.class).getActiveSessions(listener));
+            list.addAll(extra.get());
             for (MediaController c : list) {
-                if (pkg.equals(c.getPackageName())) return c;
+                if (!pkg.equals(c.getPackageName())) continue;
+                PlaybackState s = c.getPlaybackState();
+                int rank = s == null ? 0 : isPlayingState(s.getState()) ? 3
+                        : s.getState() == PlaybackState.STATE_PAUSED ? 2 : 1;
+                long at = s == null ? 0 : s.getLastPositionUpdateTime();
+                if (rank > bestRank || (rank == bestRank && at > bestAt)) {
+                    best = c;
+                    bestRank = rank;
+                    bestAt = at;
+                }
             }
         } catch (SecurityException e) {
             EventLog.add(ctx, "no access to media sessions: " + e.getMessage());
         }
-        return null;
+        return best;
     }
 
     /** PLAYING, or on its way there. */
     boolean isPlaying(String pkg) {
         MediaController c = controller(pkg);
         PlaybackState s = c == null ? null : c.getPlaybackState();
-        if (s == null) return false;
-        switch (s.getState()) {
+        return s != null && isPlayingState(s.getState());
+    }
+
+    static boolean isPlayingState(int state) {
+        switch (state) {
             case PlaybackState.STATE_PLAYING:
             case PlaybackState.STATE_BUFFERING:
             case PlaybackState.STATE_CONNECTING:
@@ -72,12 +98,19 @@ final class PlayerControl {
      * Press play on the app. Uses its live session if it has one; otherwise connects to its
      * media browser service (which starts the app) and plays through that; as a last resort
      * sends a media-button broadcast straight to the app.
+     *
+     * @param coldStart false: if the app has no session, skip its media browser (which may start
+     *     something unrelated, such as a YouTube home feed) and only send the media button.
      */
-    void play(String pkg) {
+    void play(String pkg, boolean coldStart) {
         MediaController c = controller(pkg);
         if (c != null) {
             c.getTransportControls().play();
             EventLog.add(ctx, "  play -> " + pkg + " via its media session");
+            return;
+        }
+        if (!coldStart) {
+            mediaButton(pkg, "no media session");
             return;
         }
         ComponentName svc = browserService(pkg);

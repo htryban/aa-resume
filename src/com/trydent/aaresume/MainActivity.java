@@ -40,7 +40,9 @@ public class MainActivity extends Activity {
         TextView about = new TextView(this);
         about.setText("When the car's Bluetooth connects, this starts the app below and keeps it "
                 + "playing while Android Auto connects. It only presses play while one of the "
-                + "Bluetooth devices below is the media output, so it never plays on the phone.");
+                + "Bluetooth devices below is the media output, so it never plays on the phone. "
+                + "If one of the recent apps below played more recently, within the time limit, "
+                + "it resumes that app instead.");
         about.setPadding(0, 0, 0, dp(12));
         col.addView(about);
 
@@ -79,8 +81,33 @@ public class MainActivity extends Activity {
         playerPkg.setText(p.getString(ResumeService.KEY_PLAYER, ResumeService.DEFAULT_PLAYER));
         col.addView(playerPkg);
 
+        TextView recentLabel = new TextView(this);
+        recentLabel.setText("Resume one of these instead if it played more recently "
+                + "(package names, comma separated)");
+        recentLabel.setPadding(0, dp(8), 0, 0);
+        col.addView(recentLabel);
+
+        EditText recentApps = new EditText(this);
+        recentApps.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        recentApps.setText(p.getString(ResumeService.KEY_RECENT_APPS,
+                ResumeService.DEFAULT_RECENT_APPS));
+        col.addView(recentApps);
+
+        TextView minutesLabel = new TextView(this);
+        minutesLabel.setText("...if it played within this many minutes");
+        col.addView(minutesLabel);
+
+        EditText minutes = new EditText(this);
+        minutes.setInputType(InputType.TYPE_CLASS_NUMBER);
+        minutes.setSingleLine(true);
+        minutes.setText(String.valueOf(p.getInt(ResumeService.KEY_RECENT_MINUTES,
+                ResumeService.DEFAULT_RECENT_MINUTES)));
+        col.addView(minutes);
+
         TextView devLabel = new TextView(this);
         devLabel.setText("Bluetooth media devices (comma separated, blank = any)");
+        devLabel.setPadding(0, dp(8), 0, 0);
         col.addView(devLabel);
 
         EditText devices = new EditText(this);
@@ -104,13 +131,24 @@ public class MainActivity extends Activity {
         Button save = new Button(this);
         save.setText("Save");
         save.setOnClickListener(v -> {
+            int mins;
+            try {
+                mins = Math.max(0, Integer.parseInt(minutes.getText().toString().trim()));
+            } catch (NumberFormatException e) {
+                mins = ResumeService.DEFAULT_RECENT_MINUTES;
+            }
+            minutes.setText(String.valueOf(mins));
             p.edit().putString(ResumeService.KEY_DEVICES, devices.getText().toString().trim())
+                    .putString(ResumeService.KEY_RECENT_APPS, recentApps.getText().toString().trim())
+                    .putInt(ResumeService.KEY_RECENT_MINUTES, mins)
                     .putString(ResumeService.KEY_PLAYER, playerPkg.getText().toString().trim())
                     .putString(ResumeService.KEY_BOXES, boxes.getText().toString().trim())
                     .apply();
             devices.clearFocus();
             boxes.clearFocus();
             playerPkg.clearFocus();
+            recentApps.clearFocus();
+            minutes.clearFocus();
             refresh();
         });
         col.addView(save);

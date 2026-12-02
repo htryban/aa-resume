@@ -1,5 +1,6 @@
 package com.trydent.aaresume;
 
+import android.app.Notification;
 import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Context;
@@ -13,22 +14,32 @@ import android.media.AudioDeviceCallback;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.media.AudioPlaybackConfiguration;
+import android.media.session.MediaController;
+import android.media.session.MediaSession;
+import android.media.session.MediaSessionManager;
+import android.media.session.PlaybackState;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.service.notification.NotificationListenerService;
+import android.service.notification.StatusBarNotification;
 import android.util.Log;
 import android.view.KeyEvent;
 
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 /**
  * Starts a chosen media app (Spotify) when the car's Bluetooth connects, and keeps it playing
- * through Android Auto's connection, which otherwise pauses it.
+ * through Android Auto's connection, which otherwise pauses it. If one of the "recent" apps
+ * (YouTube, Patreon, ...) played more recently than that, within {@link #KEY_RECENT_MINUTES},
+ * it resumes that app instead.
  *
  * <ul>
  *   <li>Car Bluetooth (a listed A2DP device) connects: for {@link #CONNECT_WINDOW_MS} make sure
@@ -60,6 +71,17 @@ public class ResumeService extends NotificationListenerService {
      */
     static final String KEY_BOXES = "aa_boxes";
     static final String DEFAULT_BOXES = "XDCPA73W";
+    /**
+     * Apps to resume instead of the player when they played within the last
+     * {@link #KEY_RECENT_MINUTES} minutes, and more recently than the player.
+     */
+    static final String KEY_RECENT_APPS = "recent_apps";
+    static final String DEFAULT_RECENT_APPS =
+            "app.morphe.android.youtube, com.patreon.android, com.fourthwall.wla.benemil";
+    static final String KEY_RECENT_MINUTES = "recent_minutes";
+    static final int DEFAULT_RECENT_MINUTES = 15;
+    /** Wall-clock time each package's media session last played, keyed by package. */
+    static final String LAST_PLAYED_PREFS = "last_played";
     /** When a listed Bluetooth audio device drops mid-watch, keep watching this much longer. */
     static final long HANDOVER_MS = 20_000;
 
@@ -105,6 +127,13 @@ public class ResumeService extends NotificationListenerService {
     private long lastPlayingAt;
     private long stoppedSince;
     private long pollUntil;
+    /** The app chosen when the car's Bluetooth connected, kept through Android Auto's start. */
+    private String startPkg;
+
+    // Per-session playback tracking, to know when each app last played.
+    private MediaSessionManager sessions;
+    private ComponentName self;
+    private final Map<MediaSession.Token, Tracked> tracked = new HashMap<>();
 
     // Watch state
     private boolean watching;
@@ -141,7 +170,8 @@ public class ResumeService extends NotificationListenerService {
         started = true;
         instance = this;
         audio = getSystemService(AudioManager.class);
-        player = new PlayerControl(this, handler, new ComponentName(this, ResumeService.class));
+        self = new ComponentName(this, ResumeService.class);
+        player = new PlayerControl(this, handler, self, this::trackedControllers);
 
         // Devices already connected now are not "new connections".
         for (AudioDeviceInfo d : audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
@@ -156,9 +186,19 @@ public class ResumeService extends NotificationListenerService {
             Log.w(EventLog.TAG, "car state observer unavailable", e);
         }
         audio.registerAudioDeviceCallback(deviceCallback, handler);
+        sessions = getSystemService(MediaSessionManager.class);
+        try {
+            sessions.addOnActiveSessionsChangedListener(sessionsListener, self, handler);
+            trackSessions(sessions.getActiveSessions(self));
+            StatusBarNotification[] active = getActiveNotifications();
+            if (active != null) for (StatusBarNotification sbn : active) onNotificationPosted(sbn);
+        } catch (RuntimeException e) {
+            Log.w(EventLog.TAG, "media sessions unavailable", e);
+        }
         refreshCarState("start");
         EventLog.add(this, "service started; Android Auto state " + carState
                 + ", media " + (playing ? "playing" : "stopped"));
+        EventLog.add(this, "  sessions: " + describeSessions());
     }
 
     private void stop() {
@@ -173,6 +213,9 @@ public class ResumeService extends NotificationListenerService {
         } catch (IllegalArgumentException ignored) {
         }
         getContentResolver().unregisterContentObserver(carObserver);
+        sessions.removeOnActiveSessionsChangedListener(sessionsListener);
+        for (Tracked tr : tracked.values()) tr.release();
+        tracked.clear();
         player.release();
         a2dpIds.clear();
         EventLog.add(this, "service stopped");
@@ -209,6 +252,147 @@ public class ResumeService extends NotificationListenerService {
         if (!now) stoppedSince = t;
         Log.d(EventLog.TAG, "media " + (now ? "playing" : "stopped"));
         if (watching && watchPkg == null) EventLog.add(this, "  media " + (now ? "playing" : "stopped"));
+    }
+
+    // ---- per-app "last played" -------------------------------------------------------------
+
+    private final MediaSessionManager.OnActiveSessionsChangedListener sessionsListener =
+            list -> trackSessions(list);
+
+    /*
+     * Only sessions of apps in this (the main) user count. Copies in a clone or work profile,
+     * such as a cloned YouTube, are deliberately left out. Sessions come from getActiveSessions,
+     * which lists only this user's, and from this user's media notifications, which also cover a
+     * session that has gone inactive. A session is followed until it is destroyed.
+     */
+
+    private void trackSessions(List<MediaController> list) {
+        if (list != null) for (MediaController c : list) track(c);
+    }
+
+    @Override
+    public void onNotificationPosted(StatusBarNotification sbn) {
+        if (!started || !sbn.getUser().equals(android.os.Process.myUserHandle())) return;
+        MediaSession.Token t = sbn.getNotification().extras.getParcelable(
+                Notification.EXTRA_MEDIA_SESSION, MediaSession.Token.class);
+        if (t != null && !tracked.containsKey(t)) track(new MediaController(this, t));
+    }
+
+    private void track(MediaController c) {
+        MediaSession.Token t = c.getSessionToken();
+        if (tracked.containsKey(t)) return;
+        tracked.put(t, new Tracked(c));
+        Log.d(EventLog.TAG, "tracking session of " + c.getPackageName());
+    }
+
+    private String describeSessions() {
+        StringBuilder sb = new StringBuilder();
+        for (Tracked tr : tracked.values()) {
+            PlaybackState st = tr.c.getPlaybackState();
+            if (sb.length() > 0) sb.append(", ");
+            sb.append(tr.c.getPackageName()).append(' ')
+                    .append(st == null ? "no state" : PlayerControl.stateName(st.getState()));
+        }
+        return sb.length() == 0 ? "none" : sb.toString();
+    }
+
+    /** Every session of this user seen so far that still exists. */
+    List<MediaController> trackedControllers() {
+        List<MediaController> out = new ArrayList<>();
+        for (Tracked tr : tracked.values()) out.add(tr.c);
+        return out;
+    }
+
+    /** One session's playback; records the time whenever it is playing or stops playing. */
+    private final class Tracked extends MediaController.Callback {
+        final MediaController c;
+        boolean playing;
+
+        Tracked(MediaController c) {
+            this.c = c;
+            update(c.getPlaybackState());
+            c.registerCallback(this, handler);
+        }
+
+        void update(PlaybackState s) {
+            boolean now = s != null && PlayerControl.isPlayingState(s.getState());
+            if (now || playing) markPlayed(c.getPackageName());
+            playing = now;
+        }
+
+        @Override
+        public void onPlaybackStateChanged(PlaybackState s) {
+            update(s);
+        }
+
+        @Override
+        public void onSessionDestroyed() {
+            update(null);
+            c.unregisterCallback(this);
+            tracked.remove(c.getSessionToken());
+        }
+
+        void release() {
+            if (playing) markPlayed(c.getPackageName());
+            c.unregisterCallback(this);
+        }
+    }
+
+    private void markPlayed(String pkg) {
+        getSharedPreferences(LAST_PLAYED_PREFS, MODE_PRIVATE).edit()
+                .putLong(pkg, System.currentTimeMillis()).apply();
+    }
+
+    /** Wall-clock time the app last played (now if it is playing), or 0 if never seen. */
+    private long lastPlayed(String pkg) {
+        for (Tracked tr : tracked.values()) {
+            if (tr.playing && pkg.equals(tr.c.getPackageName())) return System.currentTimeMillis();
+        }
+        return getSharedPreferences(LAST_PLAYED_PREFS, MODE_PRIVATE).getLong(pkg, 0);
+    }
+
+    /**
+     * The app to start: the recent app that played last, if it did so within the time limit,
+     * more recently than the default player, and still has a media session to resume;
+     * otherwise the default player (Spotify).
+     */
+    private String choosePlayer() {
+        SharedPreferences p = prefs();
+        String def = p.getString(KEY_PLAYER, DEFAULT_PLAYER).trim();
+        long limit = p.getInt(KEY_RECENT_MINUTES, DEFAULT_RECENT_MINUTES) * 60_000L;
+        long now = System.currentTimeMillis();
+        String best = null;
+        long bestAt = 0;
+        for (String part : p.getString(KEY_RECENT_APPS, DEFAULT_RECENT_APPS).split(",")) {
+            String pkg = part.trim();
+            if (pkg.isEmpty() || pkg.equals(def)) continue;
+            long at = lastPlayed(pkg);
+            if (at <= 0 || now - at > limit) continue;
+            if (player.controller(pkg) == null) {
+                EventLog.add(this, pkg + " played " + ago(now - at)
+                        + " ago but its media session is gone; can't resume it");
+                continue;
+            }
+            if (at > bestAt) {
+                best = pkg;
+                bestAt = at;
+            }
+        }
+        if (best == null) return def;
+        long defAt = def.isEmpty() ? 0 : lastPlayed(def);
+        if (defAt > bestAt) {
+            EventLog.add(this, best + " played " + ago(now - bestAt) + " ago, but " + def
+                    + " played after it; starting " + def);
+            return def;
+        }
+        EventLog.add(this, best + " played " + ago(now - bestAt) + " ago; resuming it instead of "
+                + (def.isEmpty() ? "nothing" : def));
+        return best;
+    }
+
+    private static String ago(long ms) {
+        long s = ms / 1000;
+        return s < 60 ? s + "s" : s / 60 + "m " + s % 60 + "s";
     }
 
     // ---- car Bluetooth ---------------------------------------------------------------------
@@ -282,9 +466,11 @@ public class ResumeService extends NotificationListenerService {
         handler.removeCallbacks(poll);
         handler.post(poll);
 
+        startPkg = null;
         if (!prefs().getBoolean(KEY_START_ON_CONNECT, true)) return;
-        String pkg = prefs().getString(KEY_PLAYER, DEFAULT_PLAYER).trim();
+        String pkg = choosePlayer();
         if (pkg.isEmpty()) return;
+        startPkg = pkg;
         startWatch(pkg, t + CONNECT_WINDOW_MS, anyDevice, FIRST_PRESS_DELAY_MS);
     }
 
@@ -343,7 +529,7 @@ public class ResumeService extends NotificationListenerService {
         long t = SystemClock.elapsedRealtime();
         if (carBtAt > 0 && t - carBtAt <= AA_AFTER_CONNECT_MS
                 && prefs().getBoolean(KEY_START_ON_CONNECT, true)) {
-            String pkg = prefs().getString(KEY_PLAYER, DEFAULT_PLAYER).trim();
+            String pkg = startPkg != null ? startPkg : choosePlayer();
             if (!pkg.isEmpty()) {
                 // Part of getting into the car: keep the player going through Android Auto's start.
                 startWatch(pkg, t + WINDOW_MS, anyDevice, -1);
@@ -431,7 +617,8 @@ public class ResumeService extends NotificationListenerService {
                         nextPressAt = t + RETRY_GAP_MS;
                         EventLog.add(ResumeService.this, "  press play " + presses + "/"
                                 + MAX_PRESSES + ", output " + (dev != null ? dev : "any"));
-                        if (watchPkg != null) player.play(watchPkg);
+                        if (watchPkg != null) player.play(watchPkg, watchPkg.equals(
+                                prefs().getString(KEY_PLAYER, DEFAULT_PLAYER).trim()));
                         else sendMediaButtonPlay();
                     }
                 }
