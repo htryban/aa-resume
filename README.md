@@ -53,17 +53,31 @@ It needs no root. Notification access is required so the system keeps the app ru
 it can see media sessions; it never reads notifications. The app to start and the device names
 can be changed in the app.
 
-## Build and install
+## Install
+
+1. Install `AAResume-<version>.apk` from the releases page.
+2. Open **AA Resume**, tap **Open notification access** and allow AA Resume.
+3. Set the names to match your car. **Bluetooth media devices** is the car's own Bluetooth
+   name as Android shows it under connected devices (default `RS5`). **Android Auto boxes** is
+   for a wireless Android Auto box that carries music itself (default `XDCPA73W`); leave it
+   blank if you don't have one. Tap **Save**.
+
+The app shows a log of recent events, which you can review after a drive. The same lines
+appear in logcat under the tag `AAResume`.
+
+Needs Android 13 or later and no root. Tested on a Motorola Razr Fold 2026 running Android 16,
+with Spotify and wireless Android Auto in an Audi (car Bluetooth plus an aftermarket Android
+Auto box) and a Toyota 4Runner (Android Auto box only).
+
+## Build from source
+
+No Gradle: JDK 17+ and the Android SDK (android-36 platform, build-tools 37.0.0).
 
 ```bash
 ./build.sh
 adb install -r aa-resume.apk
 adb shell cmd notification allow_listener com.trydent.aaresume/.ResumeService
 ```
-
-Or open the app and grant notification access from there. The app also shows a log of recent
-events, which you can review after a drive. The same lines appear in logcat under the tag
-`AAResume`.
 
 ## Testing without the car
 
@@ -76,3 +90,7 @@ Bluetooth connected instead. Either way it skips the Bluetooth-device check; add
 `--ez any_device false` to keep the check. For a warm start: send `event bluetooth` (Spotify
 starts), then `event aa`, then `adb shell cmd media_session dispatch pause` within a few seconds.
 The app should press play again about 1.5 s later.
+
+## Uninstall
+
+Uninstall the app normally. It changes no system settings.
