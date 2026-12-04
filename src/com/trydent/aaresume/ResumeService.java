@@ -373,6 +373,11 @@ public class ResumeService extends NotificationListenerService {
                         + " ago but its media session is gone; can't resume it");
                 continue;
             }
+            if (!player.canResume(pkg)) {
+                EventLog.add(this, pkg + " played " + ago(now - at) + " ago but its player has "
+                        + "shut down (" + player.describe(pkg) + "); can't resume it");
+                continue;
+            }
             if (at > bestAt) {
                 best = pkg;
                 bestAt = at;
@@ -602,6 +607,18 @@ public class ResumeService extends NotificationListenerService {
             } else {
                 if (notPlayingSince == 0) {
                     notPlayingSince = watchPkg == null && stoppedSince > 0 ? stoppedSince : t;
+                }
+                String def = prefs().getString(KEY_PLAYER, DEFAULT_PLAYER).trim();
+                if (watchPkg != null && presses > 0 && !def.isEmpty() && !watchPkg.equals(def)
+                        && !player.canResume(watchPkg)) {
+                    // A recent app that ignores play (its player shut down or errored).
+                    EventLog.add(ResumeService.this, "  " + watchPkg + " can't be resumed ("
+                            + player.describe(watchPkg) + "); starting " + def + " instead");
+                    watchPkg = def;
+                    lastPlayerState = null;
+                    presses = 0;
+                    nextPressAt = t;
+                    notPlayingSince = t - STOPPED_FOR_MS;
                 }
                 if (t - notPlayingSince >= STOPPED_FOR_MS && t >= nextPressAt
                         && presses < MAX_PRESSES) {

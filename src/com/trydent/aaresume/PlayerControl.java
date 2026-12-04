@@ -71,6 +71,21 @@ final class PlayerControl {
         return s != null && isPlayingState(s.getState());
     }
 
+    /**
+     * Whether play can bring the app back: its session is playing or paused. A STOPPED, NONE or
+     * ERROR session has released its player. YouTube does this a few minutes after being paused
+     * in the background, leaving a session that ignores play.
+     */
+    boolean canResume(String pkg) {
+        MediaController c = controller(pkg);
+        PlaybackState s = c == null ? null : c.getPlaybackState();
+        if (s == null) return false;
+        int st = s.getState();
+        if (!isPlayingState(st) && st != PlaybackState.STATE_PAUSED) return false;
+        long a = s.getActions();
+        return a == 0 || (a & (PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PLAY_PAUSE)) != 0;
+    }
+
     static boolean isPlayingState(int state) {
         switch (state) {
             case PlaybackState.STATE_PLAYING:
