@@ -32,10 +32,17 @@ No phone or Android Auto setting changes that order, so this app resumes the mus
    the app was closed or killed. If it has none, Spotify starts as usual. The app watches every
    media session's playback state to know when each app last played. It remembers this across
    restarts of AA Resume. Only copies of the apps in the main profile count: a cloned YouTube
-   in a clone or work profile is ignored, and so is its playback.
+   in a clone or work profile is never chosen to resume.
+   **You choose something else:** if you start another app yourself (any app, in any profile)
+   while it is getting Spotify going, it backs off once that app has played for 1 s, and
+   leaves it alone for the rest of that start, Android Auto's connect included. It counts a
+   play as yours if it comes before its own first press, or once Spotify has actually played,
+   so the car's own PLAY (about 5 s in) isn't mistaken for you. If something is already
+   playing when the car's Bluetooth connects, it keeps that instead of starting Spotify.
 2. **Android Auto connects** within 2 minutes of that: it keeps watching until 15 s after
    Android Auto connected and presses play again if Spotify gets paused. That covers the warm
-   start. It presses at most 4 times per start, 4 s apart.
+   start. After Spotify has played, it waits 3 s after a pause before pressing, so an app you
+   just started has time to buffer. It presses at most 4 times per start, 4 s apart.
 3. **Android Auto reconnects later in a drive:** if any media was playing within the
    previous 10 s and then stops, it sends one ordinary media-button PLAY to resume that app.
    This can be turned off.
@@ -56,8 +63,9 @@ playback with `AudioManager.registerAudioPlaybackCallback`, which covers every u
 including cloned apps.
 
 It never presses play unless music would reach the car, as above, so nothing starts in your
-pocket. If you pause, or switch to another app, within the first 25 s (or 15 s after
-Android Auto connects), it will start Spotify again. After that window it leaves playback alone.
+pocket. If you pause within the first 25 s (or 15 s after Android Auto connects), it will
+start Spotify again; switching to another app is respected, as above. After that window it
+leaves playback alone.
 It needs no root. Notification access is required so the system keeps the app running and so
 it can see media sessions. The only part of a notification it reads is the media session a
 media notification points to; it never reads their text. The app to start, the recent apps and

@@ -105,6 +105,13 @@ public class ResumeService extends NotificationListenerService {
      * pause anything started before then.
      */
     static final long FIRST_PRESS_DELAY_MS = 2_500;
+    /**
+     * When the watched app stops after it was playing, wait this long before pressing play. You
+     * may have started something else, which can take a moment to buffer before it plays.
+     */
+    static final long TAKEOVER_GRACE_MS = 3_000;
+    /** Another app playing this long while the watched app is stopped means you chose it. */
+    static final long OTHER_FOR_MS = 1_000;
     /** Wait between presses. */
     static final long RETRY_GAP_MS = 4_000;
     static final int MAX_PRESSES = 4;
@@ -129,6 +136,11 @@ public class ResumeService extends NotificationListenerService {
     private long pollUntil;
     /** The app chosen when the car's Bluetooth connected, kept through Android Auto's start. */
     private String startPkg;
+    /**
+     * You played something else yourself during this car start: no more starting the chosen
+     * app; Android Auto's connect then resumes whatever you were playing instead.
+     */
+    private boolean userChose;
 
     // Per-session playback tracking, to know when each app last played.
     private MediaSessionManager sessions;
@@ -145,6 +157,9 @@ public class ResumeService extends NotificationListenerService {
     private boolean anyDevice;    // test hook: skip the Bluetooth-device check
     private boolean waitingLogged;
     private String lastPlayerState;
+    private long watchStart;
+    private boolean sawPlaying;   // the watched app has played during this watch
+    private long otherSince;      // another app has been playing since; 0 = not
 
     // ---- lifecycle -------------------------------------------------------------------------
 
@@ -307,6 +322,7 @@ public class ResumeService extends NotificationListenerService {
     private final class Tracked extends MediaController.Callback {
         final MediaController c;
         boolean playing;
+        long playingSince;        // elapsedRealtime this session last started playing
 
         Tracked(MediaController c) {
             this.c = c;
@@ -317,6 +333,7 @@ public class ResumeService extends NotificationListenerService {
         void update(PlaybackState s) {
             boolean now = s != null && PlayerControl.isPlayingState(s.getState());
             if (now || playing) markPlayed(c.getPackageName());
+            if (now && !playing) playingSince = SystemClock.elapsedRealtime();
             playing = now;
         }
 
@@ -472,9 +489,21 @@ public class ResumeService extends NotificationListenerService {
         handler.post(poll);
 
         startPkg = null;
+        userChose = false;
         if (!prefs().getBoolean(KEY_START_ON_CONNECT, true)) return;
         String pkg = choosePlayer();
         if (pkg.isEmpty()) return;
+        updatePlaying(audio.getActivePlaybackConfigurations());
+        if (playing && !player.isPlaying(pkg)) {
+            // Something you were already playing (an app not on the list, or one in another
+            // profile, such as a cloned YouTube). Keep that instead of starting the player.
+            String who = otherPlayingApp(pkg, 0);
+            userChose = true;
+            EventLog.add(this, (who != null ? who : "another app") + " is already playing; "
+                    + "keeping it instead of starting " + pkg);
+            startWatch(null, t + CONNECT_WINDOW_MS, anyDevice, -1);
+            return;
+        }
         startPkg = pkg;
         startWatch(pkg, t + CONNECT_WINDOW_MS, anyDevice, FIRST_PRESS_DELAY_MS);
     }
@@ -532,7 +561,10 @@ public class ResumeService extends NotificationListenerService {
 
     private void onProjectionStarted(boolean anyDevice) {
         long t = SystemClock.elapsedRealtime();
-        if (carBtAt > 0 && t - carBtAt <= AA_AFTER_CONNECT_MS
+        if (carBtAt > 0 && t - carBtAt <= AA_AFTER_CONNECT_MS && userChose) {
+            EventLog.add(this, "you chose what to play during this start; not starting "
+                    + (startPkg != null ? startPkg : "the player"));
+        } else if (carBtAt > 0 && t - carBtAt <= AA_AFTER_CONNECT_MS
                 && prefs().getBoolean(KEY_START_ON_CONNECT, true)) {
             String pkg = startPkg != null ? startPkg : choosePlayer();
             if (!pkg.isEmpty()) {
@@ -573,6 +605,9 @@ public class ResumeService extends NotificationListenerService {
         notPlayingSince = firstPressDelay >= 0 ? t - STOPPED_FOR_MS : 0;
         waitingLogged = false;
         lastPlayerState = null;
+        watchStart = t;
+        sawPlaying = false;
+        otherSince = 0;
         this.anyDevice = anyDevice;
         EventLog.add(this, (pkg != null ? "keeping " + pkg + " playing" : "media "
                 + (playing ? "is playing" : "stopped " + (t - stoppedSince) / 100 / 10.0 + "s ago")
@@ -604,9 +639,30 @@ public class ResumeService extends NotificationListenerService {
             }
             if (watchedIsPlaying()) {
                 notPlayingSince = 0;
+                otherSince = 0;
+                if (watchPkg != null) sawPlaying = true;
             } else {
                 if (notPlayingSince == 0) {
                     notPlayingSince = watchPkg == null && stoppedSince > 0 ? stoppedSince : t;
+                }
+                // Did you start something else? Counted before the first press (the car's own
+                // PLAY only comes ~5 s in) or once the watched app has played (then the car's
+                // PLAY goes to it), so the car's PLAY reaching another app isn't taken for you.
+                String other = watchPkg != null && (presses == 0 || sawPlaying)
+                        ? otherMedia() : null;
+                if (other == null) {
+                    if (otherSince != 0) EventLog.add(ResumeService.this, "  other media stopped");
+                    otherSince = 0;
+                } else {
+                    if (otherSince == 0) {
+                        otherSince = t;
+                        EventLog.add(ResumeService.this, "  " + other + " is playing");
+                    }
+                    if (t - otherSince >= OTHER_FOR_MS) {
+                        userChose = true;
+                        endWatch("you started " + other + "; leaving it alone");
+                        return;
+                    }
                 }
                 String def = prefs().getString(KEY_PLAYER, DEFAULT_PLAYER).trim();
                 if (watchPkg != null && presses > 0 && !def.isEmpty() && !watchPkg.equals(def)
@@ -620,7 +676,8 @@ public class ResumeService extends NotificationListenerService {
                     nextPressAt = t;
                     notPlayingSince = t - STOPPED_FOR_MS;
                 }
-                if (t - notPlayingSince >= STOPPED_FOR_MS && t >= nextPressAt
+                long wait = sawPlaying ? TAKEOVER_GRACE_MS : STOPPED_FOR_MS;
+                if (otherSince == 0 && t - notPlayingSince >= wait && t >= nextPressAt
                         && presses < MAX_PRESSES) {
                     String dev = carOutput();
                     if (dev == null && !anyDevice) {
@@ -643,6 +700,28 @@ public class ResumeService extends NotificationListenerService {
             handler.postDelayed(this, TICK_MS);
         }
     };
+
+    /**
+     * Another app that is playing while the watched one isn't: a session of this user that
+     * started playing during this watch, or else any media audio at all (which also covers apps
+     * in other profiles). Null if none.
+     */
+    private String otherMedia() {
+        String who = otherPlayingApp(watchPkg, watchStart);
+        if (who != null) return who;
+        updatePlaying(audio.getActivePlaybackConfigurations());
+        return playing ? "another app" : null;
+    }
+
+    /** A session of this user, other than pkg's, playing since at least since. */
+    private String otherPlayingApp(String pkg, long since) {
+        for (Tracked tr : tracked.values()) {
+            if (tr.playing && tr.playingSince >= since && !tr.c.getPackageName().equals(pkg)) {
+                return tr.c.getPackageName();
+            }
+        }
+        return null;
+    }
 
     private void endWatch(String why) {
         if (!watching) return;
