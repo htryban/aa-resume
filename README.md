@@ -105,3 +105,18 @@ The app should press play again about 1.5 s later.
 ## Uninstall
 
 Uninstall the app normally. It changes no system settings.
+
+## License
+
+Copyright (C) 2026 Henry Tryban
+
+AA Resume is free software: you can redistribute it and/or modify it under the terms of the
+[GNU General Public License, version 3](LICENSE). Anyone who shares this app or a version of it
+must share its full source under the same license. Versions before this license change
+(commit `c67fa99` and earlier) were released under the MIT License.
+
+### Name
+
+The license covers the code, not the AA Resume name. Use it only to refer to this app or in
+unmodified builds of it. If you publish a modified version, give it a different name and
+application ID so it isn't mistaken for this app.
