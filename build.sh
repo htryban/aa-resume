@@ -17,8 +17,9 @@ javac --release 17 -Xlint:-options -cp "$JAR" -d "$OUT/classes" $(find src -name
 # 2. Dex
 "$BT/d8" --release --min-api 33 --lib "$JAR" --output "$OUT/dex" $(find "$OUT/classes" -name '*.class')
 
-# 3. Manifest (no resources), then classes.dex
-"$BT/aapt2" link -I "$JAR" --manifest AndroidManifest.xml -o "$OUT/unsigned.apk"
+# 3. Resources and manifest, then classes.dex
+"$BT/aapt2" compile --dir res -o "$OUT/res.zip"
+"$BT/aapt2" link -I "$JAR" --manifest AndroidManifest.xml -o "$OUT/unsigned.apk" "$OUT/res.zip"
 (cd "$OUT/dex" && zip -q ../unsigned.apk classes.dex)
 
 # 4. Align + sign (keystore is created once and reused so updates install in place)

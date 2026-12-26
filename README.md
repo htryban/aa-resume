@@ -1,3 +1,5 @@
+<img src="docs/icon.png" width="128" alt="AA Resume icon">
+
 # AA Resume
 
 Starts Spotify when the car's Bluetooth connects, and keeps it playing while wireless Android
@@ -123,8 +125,8 @@ AA Resume is free software: you can redistribute it and/or modify it under the t
 must share its full source under the same license. Versions before this license change
 (commit `c67fa99` and earlier) were released under the MIT License.
 
-### Name
+### Name and icon
 
-The license covers the code, not the AA Resume name. Use it only to refer to this app or in
-unmodified builds of it. If you publish a modified version, give it a different name and
-application ID so it isn't mistaken for this app.
+The license covers the code, not the AA Resume name or its icon. Use them only to refer to this
+app or in unmodified builds of it. If you publish a modified version, give it a different name,
+icon and application ID so it isn't mistaken for this app.
